@@ -50,6 +50,10 @@ class CabinSpace extends AudioWorkletProcessor {
     this.late = 1;
     this.port.onmessage = (event) => {
       const data = event.data || {};
+      if (data === "stop") {
+        this.stopped = true;
+        return;
+      }
       if (data.cabin) {
         this.cabin = data.cabin;
         this.tuned = false;
@@ -119,6 +123,7 @@ class CabinSpace extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs, parameters) {
+    if (this.stopped) return false;
     const out = outputs[0];
     if (!out || out.length < 2) return true;
     const left = out[0];
@@ -283,9 +288,13 @@ class LowLimiter extends AudioWorkletProcessor {
     this.delay = [new Float32Array(this.size), new Float32Array(this.size)];
     this.at = 0;
     this.gain = 1;
+    this.port.onmessage = (event) => {
+      if (event.data === "stop") this.stopped = true;
+    };
   }
 
   process(inputs, outputs, parameters) {
+    if (this.stopped) return false;
     const output = outputs[0];
     if (!output || output.length < 2) return true;
     const left = output[0];
@@ -582,6 +591,14 @@ window.westplayCabSound = (media, say, state = {}) => {
   // The sound's way through: its context, the video it comes from, and the nodes of the speakers' way (kept
   // to be undone as the speakers change).
   let audio = null;
+  // Disconnecting the outputs alone leaves worklets returning true on the real-time thread.
+  const retireNodes = () => {
+    for (const node of audio.nodes) {
+      node.port?.postMessage("stop");
+      node.disconnect();
+    }
+    audio.nodes = [];
+  };
   // Each element's way into the context, kept: an element can be taken in once only.
   const sources = new WeakMap();
   // The head as last placed. A head tracker never holds still: its noise (a few tenths of a degree, many times
@@ -639,7 +656,11 @@ window.westplayCabSound = (media, say, state = {}) => {
     // The sound is the page's own until there are speakers to play it (and a head to hear them), a cab's walls
     // to come through, or its spectrum to measure.
     if ((!video && !node) || (!audio && !(speakers && head) && !outside && !spectrumWanted)) return;
-    if (audio && node && audio.context !== node.context) audio = null;
+    if (audio && node && audio.context !== node.context) {
+      retireNodes();
+      audio = null;
+      worklet = null;
+    }
     if (!audio) {
       audio = {
         context: node ? node.context : new AudioContext(),
@@ -677,6 +698,25 @@ window.westplayCabSound = (media, say, state = {}) => {
       placeHead();
       return;
     }
+    // A song's own element replacing another (QQ Music and NetEase make a fresh <audio> per song): the same,
+    // one connection moved onto the chain already made. The source left behind is disconnected first, or
+    // every song leaves another whole cab in the graph (its processor use growing with the queue).
+    if (!node && video && audio.input && audio.wired === speakers && audio.outside === outside && audio.video !== video) {
+      let source = sources.get(video);
+      if (!source) {
+        source = context.createMediaElementSource(video);
+        sources.set(video, source);
+      }
+      try {
+        audio.source?.disconnect();
+      } catch {}
+      source.connect(audio.input);
+      audio.source = source;
+      audio.video = video;
+      placed = null;
+      placeHead();
+      return;
+    }
     if (node) {
       if (audio.source !== node) {
         try {
@@ -695,6 +735,11 @@ window.westplayCabSound = (media, say, state = {}) => {
         source = context.createMediaElementSource(video);
         sources.set(video, source);
       }
+      // The source being replaced is left connected to its old chain: disconnect it, or the old chain
+      // (its panners and its worklet) stays in the graph as another song's worth of sound to process.
+      try {
+        audio.source?.disconnect();
+      } catch {}
       audio.video = video;
       audio.source = source;
       audio.wired = undefined;
@@ -704,8 +749,7 @@ window.westplayCabSound = (media, say, state = {}) => {
     if (audio.wired === speakers && audio.outside === outside) return;
     if (speakers && !head) return;
     audio.source.disconnect();
-    for (const node of audio.nodes) node.disconnect();
-    audio.nodes = [];
+    retireNodes();
     audio.meters = null;
     audio.space = null;
     audio.limiter = null;

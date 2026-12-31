@@ -30,3 +30,23 @@ describe("the players' page scripts", () => {
     })
   }
 })
+
+it('keeps silent cab processors alive until the host retires their audio graph', () => {
+  const source = new Function('window', cabSound + '\nreturn CABIN_SPACE')({})
+  class Processor {
+    port = { onmessage: (_event: { data: string }) => {} }
+  }
+  const processors: (Processor & { process: (inputs: unknown[], outputs: unknown[]) => boolean })[] = []
+  new Function('AudioWorkletProcessor', 'sampleRate', 'registerProcessor', source)(
+    Processor,
+    48000,
+    (_name: string, Type: new () => (typeof processors)[number]) => processors.push(new Type()),
+  )
+  expect(processors).toHaveLength(2)
+  for (const processor of processors) {
+    const output = [[new Float32Array(128), new Float32Array(128)]]
+    expect(processor.process([], output)).toBe(true)
+    processor.port.onmessage({ data: 'stop' })
+    expect(processor.process([], output)).toBe(false)
+  }
+})

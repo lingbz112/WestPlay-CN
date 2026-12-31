@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react'
 import { flushSync } from 'react-dom'
 import { create } from 'zustand'
+import { IS_DEMO } from '../../shared/host'
 import type { AppId } from './apps'
 import type { Route } from './navigation'
 
@@ -91,6 +92,11 @@ const ICON_RADIUS: Record<LaunchOrigin, string> = { home: '31px', sidebar: '17px
 
 let running: ViewTransition | null = null
 
+// WebView2 158/159 can crash when taking snapshots inside the companion's reflected preview.
+function canTransition(): boolean {
+  return !IS_DEMO && typeof document.startViewTransition === 'function'
+}
+
 /**
  * Calls `next` once no screen change is animating any more: a running one is finished at once (it jumps to
  * its end), and `next` runs after its navigation has been applied, so it sees the current screen. Several
@@ -120,7 +126,7 @@ export function whenTransitionEnds(next: () => void): void {
  * it begins from the current screen.
  */
 export function animateNavigation(launch: Launch | null, update: () => void): void {
-  if (typeof document.startViewTransition !== 'function') {
+  if (!canTransition()) {
     update()
     return
   }
@@ -173,7 +179,7 @@ function intoSidebar(root: HTMLElement): void {
  */
 export function animateAppearance(update: () => void): void {
   const root = document.documentElement
-  if (typeof document.startViewTransition !== 'function' || (running && root.dataset.transition !== 'appearance')) {
+  if (!canTransition() || (running && root.dataset.transition !== 'appearance')) {
     update()
     return
   }

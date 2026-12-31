@@ -267,15 +267,23 @@ pub fn run(mut config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
     startup::mark("host: game bridge open");
 
     let stage = Stage::new(config.width, config.height)?;
-    // The GPU the cab is drawn on (graphics.rs): the player's choice, the game's if it's running, or Windows'
-    // high-performance one. Every WebView of this run draws on it.
+    // WebView2's renderer is fixed for the browser's lifetime. Capture still uses the game's GPU.
     let mut adapters = graphics::adapters();
-    let mut chosen_gpu = config.settings.get().graphics.gpu;
-    let cab_gpu = graphics::choose(chosen_gpu.as_deref(), game_adapter(&bridge), None, &adapters);
-    webview::draw_on(cab_gpu.map(graphics::browser_argument));
-    if let Some(luid) = cab_gpu {
-        log!("the cab is drawn on {}", graphics::name_of(luid, &adapters).unwrap_or_default());
-    }
+    let graphics = config.settings.get().graphics;
+    let software = graphics.software_rendering;
+    let mut chosen_gpu = graphics.gpu;
+    let cab_gpu = if software {
+        webview::draw_on(Some("--disable-gpu".into()));
+        log!("the cab requested software rendering");
+        None
+    } else {
+        let gpu = graphics::choose(chosen_gpu.as_deref(), game_adapter(&bridge), None, &adapters);
+        webview::draw_on(gpu.map(graphics::browser_argument));
+        if let Some(luid) = gpu {
+            log!("the cab is drawn on {}", graphics::name_of(luid, &adapters).unwrap_or_default());
+        }
+        gpu
+    };
     let webview = cab_webview(&stage, config.width, config.height, &config.data_dir.join("webview2"))?;
     stage.add(&webview, true)?;
     startup::mark("host: cabin browser (WebView2) ready");
@@ -327,13 +335,16 @@ pub fn run(mut config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
     let mut map_shown: (Option<String>, Option<u64>) = (None, None);
     let mut status = Status {
         webview_version: webview.version.clone(),
-        cab_adapter: cab_gpu.and_then(|luid| graphics::name_of(luid, &adapters)),
+        cab_adapter: if software {
+            Some("CPU".into())
+        } else {
+            cab_gpu.and_then(|luid| graphics::name_of(luid, &adapters))
+        },
         adapters: adapters.clone(),
         ..Default::default()
     };
 
     let mut pipeline: Option<Pipeline> = None;
-    let mut generation_counter = 0u32;
     let mut last_check = Instant::now() - Duration::from_secs(10);
     let mut last_stats = Instant::now();
     let mut last_telemetry_post = Instant::now();
@@ -503,6 +514,8 @@ pub fn run(mut config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
     let mut browser_gone = false;
     let mut gpu_changed = false;
     let mut game_liveness = Liveness::default();
+    let mut high_priority = false;
+    let mut boosted_pid = None;
     while !stop.load(Ordering::Relaxed) {
         pump_messages();
         host.heartbeat.fetch_add(1, Ordering::Release);
@@ -677,9 +690,8 @@ pub fn run(mut config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
             if needs_rebuild {
                 host.frame_generation.store(0, Ordering::Release);
                 pipeline = None;
-                generation_counter = generation_counter.wrapping_add(1);
-                let generation = ((std::process::id() & 0x00ff_ffff) << 8) | (generation_counter & 0xff);
-                match build_pipeline(&config, &stage, &bridge, wanted, generation) {
+                let generation = next_frame_generation();
+                match build_pipeline(&config, &stage, &bridge, wanted, generation, software) {
                     Ok(built) => {
                         startup::mark(if wanted.is_some() {
                             "host: capturing for the game's GPU"
@@ -699,6 +711,23 @@ pub fn run(mut config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
             }
             if last_stats.elapsed() >= Duration::from_secs(1) {
                 last_stats = Instant::now();
+                // WebView2 can replace its GPU process while the cab is running.
+                if (high_priority || boosted_pid.is_some())
+                    && let Some(pid) = webview.gpu_process_id()
+                {
+                    if boosted_pid != Some(pid) {
+                        boosted_pid = None;
+                    }
+                    if high_priority != boosted_pid.is_some() {
+                        let level = if high_priority { "above normal" } else { "normal" };
+                        if graphics::browser_priority(pid, high_priority) {
+                            boosted_pid = high_priority.then_some(pid);
+                            log!("the cab's GPU process {pid}: {level} priority");
+                        } else {
+                            log!("the cab's GPU process {pid}: couldn't set {level} priority");
+                        }
+                    }
+                }
                 let plugin = &bridge.bridge().plugin;
                 let frames = pipeline.as_ref().map_or(0, |p| p.capture.frames.load(Ordering::Relaxed));
                 // WestPlay's screen drawn, or the cab's mark in a tablet truck (the tablet itself isn't said there,
@@ -774,6 +803,12 @@ pub fn run(mut config: Config, stop: Arc<AtomicBool>) -> Result<(), Error> {
             applied_settings = Some(config.settings.generation());
             // The player may have chosen another GPU: the list again too (an external GPU plugged in).
             let graphics = config.settings.get().graphics;
+            if graphics.software_rendering != software {
+                log!("restarting the cab to change its renderer");
+                gpu_changed = true;
+                break;
+            }
+            high_priority = graphics.gpu_priority;
             if graphics.gpu != chosen_gpu {
                 chosen_gpu = graphics.gpu;
                 adapters = graphics::adapters();
@@ -2733,16 +2768,23 @@ fn start_spotify<'a>(
     spotify.as_ref()
 }
 
+// A renderer switch restarts the host thread in the same process. The game still holds the previous texture.
+fn next_frame_generation() -> u32 {
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    ((std::process::id() & 0x00ff_ffff) << 8) | u32::from(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 fn build_pipeline(
     config: &Config,
     stage: &Stage,
     bridge: &Arc<BridgeMapping>,
     luid: Option<LUID>,
     generation: u32,
+    software: bool,
 ) -> Result<Pipeline, Error> {
     let gpu = Gpu::new(luid)?;
     let shared = Arc::new(SharedFrame::new(&gpu, config.width, config.height, generation)?);
-    let capture = Capture::start(&gpu, &stage.visual()?, shared, bridge.clone())?;
+    let capture = Capture::start(&gpu, &stage.visual()?, shared, bridge.clone(), software)?;
     Ok(Pipeline { gpu, capture })
 }
 
@@ -3101,6 +3143,14 @@ pub(crate) fn is_language_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{PageMessage, PageRouteAction, parse_page_message, screen_message, settings_message};
+
+    #[test]
+    fn restarting_the_renderer_gives_the_game_a_new_texture() {
+        let before = super::next_frame_generation();
+        let after = std::thread::spawn(super::next_frame_generation).join().unwrap();
+        assert_ne!(before, after);
+        assert_ne!(after, 0);
+    }
 
     #[test]
     fn a_language_tag_is_a_language_and_up_to_two_parts() {

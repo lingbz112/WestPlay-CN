@@ -30,6 +30,8 @@ export interface Settings {
    * WestPlay picks (the game's). */
   graphics: {
     gpu: string | null
+    gpuPriority: boolean
+    softwareRendering: boolean
   }
   /** The cab's sound: its Equalizer (the cab's own Settings) and which of a coach's speakers play (here, never in
    * the cab). */
@@ -79,13 +81,7 @@ export type InteractionMode = 'hold' | 'toggle'
 /** Mirrors `westplay_host::settings::Keybinds`: the playing music's volume up and down, play/pause, the
  * track before and after, and the screen's brightness down and up. */
 export type KeybindId =
-  | 'volumeUp'
-  | 'volumeDown'
-  | 'playPause'
-  | 'previousTrack'
-  | 'nextTrack'
-  | 'brightnessDown'
-  | 'brightnessUp'
+  'volumeUp' | 'volumeDown' | 'playPause' | 'previousTrack' | 'nextTrack' | 'brightnessDown' | 'brightnessUp'
 
 /** In a row as their default keys are (1, 2, 3), as on a stereo: volume down, play/pause, volume up; the
  * track keys as a keyboard's media row has them, before and after; then brightness down and up. */

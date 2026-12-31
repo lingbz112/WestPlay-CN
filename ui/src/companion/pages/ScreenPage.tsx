@@ -13,6 +13,7 @@ import type { CoachSpeakers } from '../useSettings'
  */
 export function ScreenPage({ status, settings, setup, cw }: PageProps) {
   const w = cw.screen
+  const current = settings.settings
   const state = screenState(status)
   // Known once the cabin page has said (it owns the state): the switch waits for it.
   const open = status?.westplayOpen ?? null
@@ -94,6 +95,43 @@ export function ScreenPage({ status, settings, setup, cw }: PageProps) {
         </Note>
       )}
       <GpuChooser status={status} settings={settings} cw={cw} />
+      {current && (
+        <Group place={7}>
+          <Row
+            title="高优先级(beta)"
+            detail="使用较高优先级运行WestPlay。如果车机运行卡顿请尝试开启。"
+            accessory={
+              <Switch
+                on={current.graphics.gpuPriority}
+                label="高优先级(beta)"
+                change={(gpuPriority) =>
+                  settings.update({ ...current, graphics: { ...current.graphics, gpuPriority } })
+                }
+              />
+            }
+          />
+          <Row
+            title="CPU渲染(beta)"
+            detail={
+              <>
+                使用CPU渲染车机画面，可以有效解决部分架构较旧显卡占用较大时的车机卡顿问题。如果你遇到任何问题，请关闭此开关。如果你的CPU性能较弱，也建议关闭此开关。
+                <br />
+                在此模式下车机会强制锁定30fps。
+              </>
+            }
+            accessory={
+              <Switch
+                on={current.graphics.softwareRendering}
+                label="CPU渲染(beta)"
+                change={(softwareRendering) =>
+                  settings.update({ ...current, graphics: { ...current.graphics, softwareRendering } })
+                }
+              />
+            }
+          />
+        </Group>
+      )}
+      {settings.error && <Note tone="bad">{settings.error}</Note>}
       <CoachChooser status={status} settings={settings} cw={cw} />
       {status?.error && <Note tone="bad">{status.error}</Note>}
     </Panel>
@@ -110,10 +148,10 @@ function GpuChooser({ status, settings: state, cw }: Pick<PageProps, 'status' | 
   const w = cw.screen
   const { settings, update } = state
   const adapters = status?.adapters ?? []
-  if (!settings || adapters.length < 2) return null
+  if (!settings || settings.graphics.softwareRendering || adapters.length < 2) return null
   const chosen = adapters.some((adapter) => adapter.id === settings.graphics.gpu) ? settings.graphics.gpu : null
   const choose = (gpu: string | null) => {
-    if (gpu !== settings.graphics.gpu) void update({ ...settings, graphics: { gpu } })
+    if (gpu !== settings.graphics.gpu) void update({ ...settings, graphics: { ...settings.graphics, gpu } })
   }
   return (
     <>
@@ -157,7 +195,7 @@ function CoachChooser({ status, settings: state, cw }: Pick<PageProps, 'status' 
   }
   return (
     <>
-      <Group title={w.coachSpeakers} place={7} disabled={off}>
+      <Group title={w.coachSpeakers} place={8} disabled={off}>
         <Row
           title={w.coachDriver}
           detail={w.coachDriverDetail}

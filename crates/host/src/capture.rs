@@ -1,5 +1,5 @@
 //! Captures the offscreen WebView2 visual with Windows Graphics Capture and publishes frames into the
-//! shared texture, at most [`MAX_FPS`] per second. WGC only delivers frames when the content changes, so
+//! shared texture, up to 60 fps on GPU or 30 fps with CPU rendering. WGC only delivers frames when the content changes, so
 //! an idle UI costs nothing; and so a frame that arrives before it's due is kept, not dropped, and goes out
 //! when it is: dropped, it might be the last of an animation or a cursor move, and nothing would come to
 //! replace it.
@@ -41,13 +41,11 @@ use crate::gpu::{Gpu, Lock, SharedFrame};
 /// Frames per second published to the game. Chromium renders at the monitor's refresh rate.
 pub const MAX_FPS: u32 = 60;
 const FRAME_INTERVAL: Duration = Duration::from_micros(1_000_000 / MAX_FPS as u64);
+const CPU_FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000u64.div_ceil(30));
 /// Tolerance for capture timing jitter.
 const FRAME_JITTER: Duration = Duration::from_micros(1_500);
 /// Frames in the capture pool: one kept in the mailbox, one being published, one WGC draws into.
 const POOL_FRAMES: i32 = 3;
-/// How soon the cursor's frame may go out again after the last, as it moves or changes between the page's frames
-/// (as often as a fast game takes frames, and its fades smoothly).
-const CURSOR_INTERVAL: Duration = Duration::from_millis(6);
 
 pub struct Capture {
     pool: Direct3D11CaptureFramePool,
@@ -69,9 +67,8 @@ pub struct Capture {
     has_clean: Cell<bool>,
     /// Draws the cursor (`None`: Direct2D couldn't be had here, and the page draws its own).
     painter: Option<Painter>,
-    /// The cursor as last drawn into the shared frame, and when; whether drawing it failed (said once).
+    /// The cursor as last drawn into the shared frame; whether drawing it failed (said once).
     drawn: Cell<Option<Look>>,
-    cursor_at: Cell<Instant>,
     draw_failed: Cell<bool>,
     /// What's under the cursor in the page's last frame, light or not (the cursor goes dark over light).
     under: Option<UnderCursor>,
@@ -85,7 +82,13 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn start(gpu: &Gpu, visual: &Visual, shared: Arc<SharedFrame>, bridge: Arc<BridgeMapping>) -> Result<Self> {
+    pub fn start(
+        gpu: &Gpu,
+        visual: &Visual,
+        shared: Arc<SharedFrame>,
+        bridge: Arc<BridgeMapping>,
+        software: bool,
+    ) -> Result<Self> {
         let item = GraphicsCaptureItem::CreateFromVisual(visual)?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &gpu.winrt_device,
@@ -95,8 +98,11 @@ impl Capture {
         )?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
+        // Let the mailbox pace output instead of stacking Windows' 16 ms throttle on top of it.
+        // Older Windows versions without this property keep their default.
+        let _ = session.SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 10_000 });
 
-        let mailbox = Arc::new(Mailbox::new(Instant::now()));
+        let mailbox = Arc::new(Mailbox::new(Instant::now(), software));
         let arrived = Arc::new(AtomicU64::new(0));
         pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new({
             let mailbox = mailbox.clone();
@@ -141,7 +147,6 @@ impl Capture {
             has_clean: Cell::new(false),
             painter,
             drawn: Cell::new(None),
-            cursor_at: Cell::new(Instant::now()),
             draw_failed: Cell::new(false),
             under: UnderCursor::new(&gpu.device).ok(),
             dimmer,
@@ -198,12 +203,8 @@ impl Capture {
                 }
             }
         });
-        match sent {
-            Some(true) => self.sent(cursor, now),
-            Some(false) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            None => {}
+        if sent == Some(false) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
         // What's under the cursor, read again now and then from the page's last frame.
         if let (Some(look), Some(under)) = (cursor, &self.under)
@@ -214,27 +215,18 @@ impl Capture {
         }
         // The cursor moved or changed, or the screen's light, and no new frame of the page's to take it: the last one
         // again, with it.
-        if sent != Some(true)
+        if sent.is_none()
             && self.has_clean.get()
             && (cursor != self.drawn.get() || self.light.get() != self.drawn_light.get())
-            && now.saturating_duration_since(self.cursor_at.get()) >= CURSOR_INTERVAL
+            && self.mailbox.redraw_due(now)
         {
             match self.compose(cursor, placement) {
-                Lock::Held => self.sent(cursor, now),
+                Lock::Held => self.mailbox.published(now),
                 // Tried again next turn.
                 Lock::Busy => {}
                 Lock::Abandoned => self.abandoned.store(true, Ordering::Relaxed),
             }
         }
-    }
-
-    /// A frame went out, with `cursor` on it.
-    fn sent(&self, cursor: Option<Look>, now: Instant) {
-        self.bridge.bridge().host.frame_seq.fetch_add(1, Ordering::Release);
-        self.frames.fetch_add(1, Ordering::Relaxed);
-        self.drawn.set(cursor);
-        self.drawn_light.set(self.light.get());
-        self.cursor_at.set(now);
     }
 
     /// Keeps a frame of the page's as captured, and sends it out with the cursor on it.
@@ -288,7 +280,12 @@ impl Capture {
         {
             crate::log!("cursor: couldn't be drawn: {e}");
         }
+        // Publish the sequence with the pixels under the same lock.
+        self.bridge.bridge().host.frame_seq.fetch_add(1, Ordering::Release);
         self.shared.unlock();
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.drawn.set(cursor);
+        self.drawn_light.set(self.light.get());
         Lock::Held
     }
 }
@@ -432,11 +429,12 @@ impl Drop for Capture {
     }
 }
 
-/// The newest captured frame not yet published, and when the next may go out: on a fixed [`MAX_FPS`]
+/// The newest captured frame not yet published, and when the next may go out. GPU rendering uses a fixed
 /// schedule (comparing against "time since the last frame" instead would halve a 75 Hz stream to 37.5
 /// fps). Its lock is only ever held to swap a frame in or out, never across GPU work (see the module).
 struct Mailbox<F> {
     slot: Mutex<Slot<F>>,
+    software: bool,
 }
 
 struct Slot<F> {
@@ -445,8 +443,12 @@ struct Slot<F> {
 }
 
 impl<F> Mailbox<F> {
-    fn new(now: Instant) -> Self {
-        Self { slot: Mutex::new(Slot { frame: None, due: now }) }
+    fn new(now: Instant, software: bool) -> Self {
+        Self { slot: Mutex::new(Slot { frame: None, due: now }), software }
+    }
+
+    fn due(&self, now: Instant, due: Instant) -> bool {
+        now >= due || (!self.software && now + FRAME_JITTER >= due)
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot<F>> {
@@ -461,10 +463,16 @@ impl<F> Mailbox<F> {
     /// The waiting frame, if its turn has come.
     fn take_due(&self, now: Instant) -> Option<F> {
         let mut slot = self.slot();
-        if now + FRAME_JITTER < slot.due {
+        if !self.due(now, slot.due) {
             return None;
         }
         slot.frame.take()
+    }
+
+    /// Cursor and brightness changes use a free slot; a new page frame already includes both.
+    fn redraw_due(&self, now: Instant) -> bool {
+        let slot = self.slot();
+        slot.frame.is_none() && self.due(now, slot.due)
     }
 
     /// The frame taken went out: the next is due an interval on, staying on schedule; or, after an idle
@@ -472,7 +480,14 @@ impl<F> Mailbox<F> {
     /// over from it rather than letting frames catch up.
     fn published(&self, now: Instant) {
         let mut slot = self.slot();
-        slot.due = if now >= slot.due + FRAME_INTERVAL { now + FRAME_INTERVAL } else { slot.due + FRAME_INTERVAL };
+        slot.due = if self.software {
+            // No early frames or catch-up bursts after a slow CPU frame.
+            now + CPU_FRAME_INTERVAL
+        } else if now >= slot.due + FRAME_INTERVAL {
+            now + FRAME_INTERVAL
+        } else {
+            slot.due + FRAME_INTERVAL
+        };
     }
 
     /// The frame taken couldn't go out: it waits again, unless a newer one came meanwhile (then it's
@@ -507,9 +522,53 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn cpu_rendering_caps_page_and_cursor_updates_together_at_30_fps() {
+        let start = Instant::now();
+        let mailbox = Mailbox::new(start, true);
+        let mut sent = 0;
+        for ms in 0..1000 {
+            let now = start + Duration::from_millis(ms);
+            if ms % 80 == 0 {
+                mailbox.put(ms);
+            }
+            if flush(&mailbox, now, |_| true) == Some(true) {
+                sent += 1;
+            } else if mailbox.redraw_due(now) {
+                mailbox.published(now);
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 30);
+        let later = start + Duration::from_secs(3);
+        mailbox.put(1);
+        assert_eq!(flush(&mailbox, later, |_| true), Some(true));
+        assert!(!mailbox.redraw_due(later + Duration::from_millis(33)));
+        mailbox.put(2);
+        assert_eq!(flush(&mailbox, later + Duration::from_millis(33), |_| true), None);
+        assert_eq!(flush(&mailbox, later + CPU_FRAME_INTERVAL, |&frame| frame == 2), Some(true));
+    }
+
+    #[test]
+    fn cursor_redraws_share_the_page_schedule_and_never_overtake_a_waiting_frame() {
+        let start = Instant::now();
+        let mailbox = Mailbox::new(start, false);
+        mailbox.put(1);
+        assert_eq!(flush(&mailbox, start, |_| true), Some(true));
+        assert!(!mailbox.redraw_due(start + Duration::from_millis(6)));
+        assert!(mailbox.redraw_due(start + FRAME_INTERVAL));
+        mailbox.published(start + FRAME_INTERVAL);
+        mailbox.put(2);
+        let due = start + FRAME_INTERVAL * 2;
+        assert!(!mailbox.redraw_due(due));
+        assert_eq!(flush(&mailbox, due, |_| false), Some(false));
+        assert!(!mailbox.redraw_due(due));
+        assert_eq!(flush(&mailbox, due, |&frame| frame == 2), Some(true));
+    }
+
+    #[test]
     fn a_frame_arriving_early_waits_for_its_turn_and_still_goes_out() {
         let start = Instant::now();
-        let mailbox = Mailbox::new(start);
+        let mailbox = Mailbox::new(start, false);
         // The first frame goes out at once.
         mailbox.put(1);
         assert_eq!(flush(&mailbox, start, |_| true), Some(true));
@@ -532,7 +591,7 @@ mod tests {
     #[test]
     fn a_frame_the_game_was_busy_for_is_tried_again_unless_a_newer_came() {
         let start = Instant::now();
-        let mailbox = Mailbox::new(start);
+        let mailbox = Mailbox::new(start, false);
         mailbox.put(1);
         assert_eq!(flush(&mailbox, start, |_| false), Some(false));
         // Still waiting, and goes out on the next try.
@@ -553,7 +612,7 @@ mod tests {
     #[test]
     fn stays_on_schedule_without_a_backlog_after_idling() {
         let start = Instant::now();
-        let mailbox = Mailbox::new(start);
+        let mailbox = Mailbox::new(start, false);
         mailbox.put(0);
         flush(&mailbox, start, |_| true);
         // A 75 Hz stream: frames go out on the 60 Hz grid.
@@ -627,7 +686,7 @@ mod tests {
     #[test]
     fn handing_frames_over_under_the_device_lock_never_deadlocks_with_publishing() {
         let device = Arc::new(Mutex::new(()));
-        let mailbox = Arc::new(Mailbox::new(Instant::now()));
+        let mailbox = Arc::new(Mailbox::new(Instant::now(), false));
         let (done, finished) = mpsc::channel();
         let capture = {
             let (device, mailbox, done) = (device.clone(), mailbox.clone(), done.clone());

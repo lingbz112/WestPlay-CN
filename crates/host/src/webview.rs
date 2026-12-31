@@ -15,9 +15,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS,
     COREWEBVIEW2_MOUSE_EVENT_KIND, COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS, COREWEBVIEW2_PROCESS_FAILED_KIND,
     COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2CompositionController, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Controller3, ICoreWebView2Environment, ICoreWebView2Environment3,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_PROCESS_KIND,
+    COREWEBVIEW2_PROCESS_KIND_GPU, CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_2,
+    ICoreWebView2_3, ICoreWebView2CompositionController, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2Controller3, ICoreWebView2Environment, ICoreWebView2Environment3, ICoreWebView2Environment8,
     ICoreWebView2EnvironmentOptions, ICoreWebView2Settings5, ICoreWebView2Settings6,
 };
 use webview2_com::{
@@ -448,6 +449,27 @@ impl OffscreenWebView {
     /// Its WebView2 environment, for another WebView on its profile (a window: signin.rs).
     pub fn environment(&self) -> &ICoreWebView2Environment {
         &self.environment
+    }
+
+    /// The GPU process drawing this WebView's profiles, to set only its scheduling priority.
+    pub fn gpu_process_id(&self) -> Option<u32> {
+        let environment: ICoreWebView2Environment8 = self.environment.cast().ok()?;
+        // SAFETY: the returned collection and its items are WebView2-owned COM objects.
+        let processes = unsafe { environment.GetProcessInfos().ok()? };
+        let mut count = 0;
+        // SAFETY: `count` is a local for WebView2 to fill.
+        unsafe { processes.Count(&mut count).ok()? };
+        (0..count).find_map(|index| {
+            // SAFETY: the index is within the collection's count.
+            let process = unsafe { processes.GetValueAtIndex(index).ok()? };
+            let (mut pid, mut kind) = (0, COREWEBVIEW2_PROCESS_KIND::default());
+            // SAFETY: both outputs are local values for WebView2 to fill.
+            unsafe {
+                process.ProcessId(&mut pid).ok()?;
+                process.Kind(&mut kind).ok()?;
+            }
+            (kind == COREWEBVIEW2_PROCESS_KIND_GPU).then_some(pid as u32)
+        })
     }
 
     /// Forgets every cookie of the WebView's profile (signing out of whatever it was signed in to), coming back

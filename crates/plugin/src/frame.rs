@@ -5,6 +5,7 @@
 //! use, so a frame we could not pick up in time (contention) simply means showing the previous one.
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use westplay_shared::{FRAME_KEY, SCREEN_HEIGHT, SCREEN_WIDTH, frame_texture_name};
 use windows::Win32::Foundation::E_INVALIDARG;
@@ -27,6 +28,48 @@ pub struct FrameSource {
     local: Option<ID3D11Texture2D>,
     last_sequence: u64,
     has_frame: bool,
+    stats: Option<ReceiveStats>,
+}
+
+/// Only count new copies while the game is asking for this screen.
+struct ReceiveStats {
+    start: Instant,
+    polled: Instant,
+    received: Option<Instant>,
+    frames: u32,
+    skipped: u64,
+    longest: Duration,
+}
+
+impl ReceiveStats {
+    fn new(now: Instant) -> Self {
+        Self { start: now, polled: now, received: None, frames: 0, skipped: 0, longest: Duration::ZERO }
+    }
+
+    fn sample(&mut self, now: Instant, advance: u64) {
+        if now.duration_since(self.polled) >= Duration::from_secs(1) {
+            *self = Self::new(now);
+        }
+        self.polled = now;
+        if advance > 0 {
+            if let Some(last) = self.received.replace(now) {
+                self.longest = self.longest.max(now.duration_since(last));
+                self.skipped += advance - 1;
+            }
+            self.frames += 1;
+        }
+        let elapsed = now.duration_since(self.start);
+        if elapsed >= Duration::from_secs(10) {
+            log!(
+                "frame: {} new frames received ({:.1} fps), {} updates skipped, longest interval {} ms",
+                self.frames,
+                f64::from(self.frames) / elapsed.as_secs_f64(),
+                self.skipped,
+                self.longest.as_millis()
+            );
+            *self = Self { received: self.received, ..Self::new(now) };
+        }
+    }
 }
 
 impl FrameSource {
@@ -60,17 +103,22 @@ impl FrameSource {
             let (shared, mutex) = self.shared.as_ref()?;
             let local = self.local.as_ref()?;
             let sequence = host.frame_seq.load(Ordering::Acquire);
+            let previous = self.last_sequence;
             if sequence != self.last_sequence {
                 // Zero timeout: never stall the game's render thread. `AcquireSync` reports a timeout as a
                 // success code, so compare the raw HRESULT.
                 let acquired = (Interface::vtable(mutex).AcquireSync)(mutex.as_raw(), FRAME_KEY, 0);
                 if acquired.0 == 0 {
                     context.CopyResource(local, shared);
+                    self.last_sequence = host.frame_seq.load(Ordering::Acquire);
                     let _ = mutex.ReleaseSync(FRAME_KEY);
-                    self.last_sequence = sequence;
                     self.has_frame = true;
                 }
             }
+            let now = Instant::now();
+            self.stats
+                .get_or_insert_with(|| ReceiveStats::new(now))
+                .sample(now, self.last_sequence.saturating_sub(previous));
             self.has_frame.then(|| (local.clone(), self.last_sequence))
         }
     }
@@ -85,6 +133,7 @@ impl FrameSource {
             self.local = None;
             self.has_frame = false;
             self.last_sequence = 0;
+            self.stats = None;
             match self.try_open(device, generation) {
                 Ok(()) => log!("frame: opened shared texture generation {generation}"),
                 Err(e) => log!("frame: cannot open shared texture generation {generation}: {e}"),
@@ -154,6 +203,18 @@ fn frame_fits(width: u32, height: u32, format: DXGI_FORMAT, samples: u32) -> Res
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    #[test]
+    fn receiving_counts_new_frames_and_excludes_time_away_from_the_screen() {
+        let start = Instant::now();
+        let mut stats = ReceiveStats::new(start);
+        stats.sample(start, 40);
+        stats.sample(start + Duration::from_millis(16), 0);
+        stats.sample(start + Duration::from_millis(32), 3);
+        assert_eq!((stats.frames, stats.skipped, stats.longest.as_millis()), (2, 2, 32));
+        stats.sample(start + Duration::from_secs(3), 100);
+        assert_eq!((stats.frames, stats.skipped, stats.longest.as_millis()), (1, 0, 0));
+    }
 
     #[test]
     fn takes_only_the_frames_the_screens_are_made_for() {

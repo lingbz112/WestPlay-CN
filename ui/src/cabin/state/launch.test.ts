@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { carriesLaunch, type Launch, launchFor, transitionKind } from './launch'
 import type { Route } from './navigation'
 
@@ -6,6 +6,34 @@ const home: Route = { kind: 'home' }
 const dashboard: Route = { kind: 'dashboard' }
 const music: Route = { kind: 'app', app: 'music' }
 const maps: Route = { kind: 'app', app: 'maps' }
+
+it.each([
+  ['?demo&power', 0],
+  ['', 2],
+] as const)('only skips transition snapshots in the companion preview (search "%s")', async (search, count) => {
+  vi.stubGlobal('location', { search })
+  const startViewTransition = vi.fn((update: () => void) => {
+    update()
+    return { finished: Promise.resolve() }
+  })
+  const documentElement = { dataset: {}, style: { removeProperty: vi.fn() } }
+  vi.stubGlobal('document', { documentElement, startViewTransition })
+  try {
+    vi.resetModules()
+    const { animateNavigation, animateAppearance } = await import('./launch')
+    const navigate = vi.fn()
+    const changeAppearance = vi.fn()
+    animateNavigation(null, navigate)
+    await Promise.resolve()
+    animateAppearance(changeAppearance)
+    expect(startViewTransition).toHaveBeenCalledTimes(count)
+    expect(navigate).toHaveBeenCalledOnce()
+    expect(changeAppearance).toHaveBeenCalledOnce()
+  } finally {
+    vi.unstubAllGlobals()
+    vi.resetModules()
+  }
+})
 
 describe('launchFor', () => {
   it('opens an app out of the icon that was clicked', () => {

@@ -6,12 +6,33 @@
 //! the one the player chose in the companion, if it's there. A different GPU than the one WebView2 was
 //! started on takes starting WebView2 again (lib.rs ends the host's run with [`GpuChanged`]).
 
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL,
+    D3DKMTSetProcessSchedulingPriorityClass,
+};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1,
     IDXGIFactory6,
 };
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_INFORMATION};
 use windows::core::Interface;
+
+/// Sets the GPU scheduling priority of one WebView2 GPU process.
+pub fn browser_priority(pid: u32, high: bool) -> bool {
+    // SAFETY: the process handle is only used for this GPU priority update and is closed after.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_SET_INFORMATION, false, pid) }) else { return false };
+    // SAFETY: `process` is a live handle opened with PROCESS_SET_INFORMATION.
+    let status = unsafe {
+        D3DKMTSetProcessSchedulingPriorityClass(
+            process,
+            if high { D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL } else { D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL },
+        )
+    };
+    // SAFETY: this is the owned handle from OpenProcess above.
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(process) };
+    status.0 == 0
+}
 
 /// A GPU: its id (what the player's choice is kept as: its PCI ids, the same from boot to boot, where a
 /// LUID isn't), its name, and its LUID this boot.

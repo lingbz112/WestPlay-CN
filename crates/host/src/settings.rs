@@ -152,6 +152,10 @@ impl SoundSettings {
 pub struct GraphicsSettings {
     #[serde(deserialize_with = "lenient")]
     pub gpu: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub gpu_priority: bool,
+    #[serde(deserialize_with = "lenient")]
+    pub software_rendering: bool,
 }
 
 /// How the screen looks: its wallpaper (chosen in the cab's Settings or the companion's Customize) and its
@@ -597,7 +601,11 @@ mod tests {
                 icon_set: Some("Retro".into()),
                 icon_style: IconStyle::Dark,
             },
-            graphics: GraphicsSettings { gpu: Some("10de:2702:00000000:161".into()) },
+            graphics: GraphicsSettings {
+                gpu: Some("10de:2702:00000000:161".into()),
+                gpu_priority: true,
+                software_rendering: true,
+            },
             sound: SoundSettings {
                 enabled: true,
                 preset: Some("cabin-a".into()),
@@ -617,6 +625,8 @@ mod tests {
         assert!(json.contains("\"truckStrip\": \"off\""), "{json}");
         assert!(json.contains("\"language\": \"pt_br\""), "{json}");
         let saved: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved["graphics"]["gpuPriority"], true);
+        assert_eq!(saved["graphics"]["softwareRendering"], true);
         assert_eq!(saved["sound"]["enabled"], true, "{json}");
         assert_eq!(saved["sound"]["preset"], "cabin-a", "{json}");
         assert_eq!(saved["sound"]["limiter"]["threshold"], -9.0, "{json}");
@@ -650,6 +660,30 @@ mod tests {
         assert!(partial.map.buildings && partial.map.roads);
         // And from before the language could be chosen: the game's.
         assert_eq!(partial.language, None);
+    }
+
+    #[test]
+    fn software_rendering_is_opt_in_and_preserves_graphics_settings() {
+        assert!(!Settings::default().graphics.software_rendering);
+        for graphics in [
+            r#"{"gpu":"chosen","gpuPriority":true}"#,
+            r#"{"gpu":"chosen","gpuPriority":true,"softwareRendering":"bad"}"#,
+        ] {
+            let settings = parse(&format!(r#"{{"graphics":{graphics}}}"#)).unwrap();
+            assert!(!settings.graphics.software_rendering);
+            assert!(settings.graphics.gpu_priority);
+            assert_eq!(settings.graphics.gpu.as_deref(), Some("chosen"));
+        }
+    }
+
+    #[test]
+    fn gpu_priority_is_opt_in_and_keeps_the_chosen_gpu() {
+        assert!(!Settings::default().graphics.gpu_priority);
+        for graphics in [r#"{"gpu":"chosen"}"#, r#"{"gpu":"chosen","gpuPriority":"bad"}"#] {
+            let settings = parse(&format!(r#"{{"graphics":{graphics}}}"#)).unwrap();
+            assert!(!settings.graphics.gpu_priority);
+            assert_eq!(settings.graphics.gpu.as_deref(), Some("chosen"));
+        }
     }
 
     #[test]

@@ -84,7 +84,7 @@ let settings: Settings = {
   },
   screen: { truckStrip: 'auto' },
   look: { wallpaper: null, iconSet: null, iconStyle: 'auto' },
-  graphics: { gpu: null },
+  graphics: { gpu: null, gpuPriority: false, softwareRendering: false },
   sound: {
     equalizer: { bass: 0, mid: 0, treble: 0, advanced: false, bands: Array.from({ length: 15 }, () => 0) },
     custom: false,
@@ -150,7 +150,9 @@ function status(): HostStatus {
     webviewVersion: '141.0.3537.71',
     adapter: gameState === 'off' ? null : ADAPTERS[0].name,
     // The one chosen, or WestPlay's pick: the game's.
-    cabAdapter: (ADAPTERS.find((adapter) => adapter.id === settings.graphics.gpu) ?? ADAPTERS[0]).name,
+    cabAdapter: settings.graphics.softwareRendering
+      ? 'CPU'
+      : (ADAPTERS.find((adapter) => adapter.id === settings.graphics.gpu) ?? ADAPTERS[0]).name,
     gameAdapter: gameState === 'off' ? null : ADAPTERS[0].name,
     adapters: ADAPTERS,
     framesPerSecond: live ? 58 + Math.round(Math.random() * 3) : 0,

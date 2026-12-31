@@ -14,6 +14,7 @@ import { allChecked, type PageProps, useGameCheck } from './page'
  */
 export function Setup(props: PageProps) {
   const { setup, refreshSetup, cw, checked, uninstall, tutorial, chooseLanguage, settings } = props
+  const current = settings.settings
   const screen = useScreen()
   const words = useWords()
   const w = cw.setup
@@ -153,7 +154,7 @@ export function Setup(props: PageProps) {
       <Group place={4 + games.length + notSetUp.length}>
         <Row
           title={w.language}
-          value={settings.settings?.language ? ownName(settings.settings.language) : w.languageAutomatic}
+          value={current?.language ? ownName(current.language) : w.languageAutomatic}
           link
           onClick={chooseLanguage}
         />

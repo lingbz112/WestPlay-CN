@@ -157,7 +157,7 @@ export function Row({
   hover,
 }: {
   title: string
-  detail?: string
+  detail?: ReactNode
   value?: string
   accessory?: ReactNode
   onClick?: () => void

@@ -25,6 +25,7 @@ dist/
 /.claude/
 
 # Signing keys (the updater's private key stays with its owner, outside the repository)
+/.tauri/
 *.key
 
 # AGENT

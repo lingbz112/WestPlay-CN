@@ -31,15 +31,14 @@ static WAS_DOWN: [AtomicBool; KEYBIND_COUNT] = [const { AtomicBool::new(false) }
 static HELD: Mutex<[Held; KEYBIND_COUNT]> = Mutex::new([Held::UP; KEYBIND_COUNT]);
 
 /// Once a frame: counts each new press (and each hold) of a bound key whose binding counts, for the app.
-pub fn on_frame() {
+pub fn on_frame(in_game: bool) {
     let Some(bridge) = bridge::get() else { return };
-    let in_game = crate::d3d::game_shown();
     let now = Instant::now();
     // A press of WestPlay's whose release never came as a message (the window lost the keyboard): over once
     // the key is up.
     for (key, ours) in PRESSED_FOR_WESTPLAY.iter().enumerate() {
         // SAFETY: a plain query, no pointers.
-        if ours.load(Ordering::Acquire) && unsafe { GetAsyncKeyState(key as i32) } as u16 & 0x8000 == 0 {
+        if ours.load(Ordering::Acquire) && (!in_game || unsafe { GetAsyncKeyState(key as i32) } as u16 & 0x8000 == 0) {
             ours.store(false, Ordering::Release);
         }
     }
@@ -54,7 +53,7 @@ pub fn on_frame() {
         // SAFETY: a plain query, no pointers.
         let down = unsafe { GetAsyncKeyState(key as i32) } as u16 & 0x8000 != 0;
         if keybind.holds() {
-            match held[i].step(down, || in_game && counts(with_interaction_key), now) {
+            match held[i].step(down, in_game, || counts(with_interaction_key), now) {
                 Some(Pressed::Press) => {
                     bridge.plugin.keybind_presses[i].fetch_add(1, Ordering::AcqRel);
                     log!("keybind {keybind:?} pressed");
@@ -98,7 +97,11 @@ impl Held {
 
     /// The key `down` or not at `now`: a press as it's let go before the hold's time, a hold once it's down that
     /// long. `counts` is asked as it goes down.
-    fn step(&mut self, down: bool, counts: impl FnOnce() -> bool, now: Instant) -> Option<Pressed> {
+    fn step(&mut self, down: bool, in_game: bool, counts: impl FnOnce() -> bool, now: Instant) -> Option<Pressed> {
+        if !in_game {
+            *self = Self { since: down.then_some(now), ..Self::UP };
+            return None;
+        }
         match (down, self.since) {
             (true, None) => {
                 *self = Held { since: Some(now), counts: counts(), held: false };
@@ -227,21 +230,21 @@ mod tests {
         let at = |ms: u64| start + Duration::from_millis(ms);
         // Pressed and let go: a press, as it's let go (not as it went down).
         let mut key = Held::UP;
-        assert_eq!(key.step(true, || true, at(0)), None);
-        assert_eq!(key.step(true, || true, at(300)), None);
-        assert_eq!(key.step(false, || true, at(320)), Some(Pressed::Press));
+        assert_eq!(key.step(true, true, || true, at(0)), None);
+        assert_eq!(key.step(true, true, || true, at(300)), None);
+        assert_eq!(key.step(false, true, || true, at(320)), Some(Pressed::Press));
         // Held: a hold at a second, once; let go after, no press.
-        assert_eq!(key.step(true, || true, at(1000)), None);
-        assert_eq!(key.step(true, || true, at(1990)), None);
-        assert_eq!(key.step(true, || true, at(2000)), Some(Pressed::Hold));
-        assert_eq!(key.step(true, || true, at(6000)), None);
-        assert_eq!(key.step(false, || true, at(6100)), None);
+        assert_eq!(key.step(true, true, || true, at(1000)), None);
+        assert_eq!(key.step(true, true, || true, at(1990)), None);
+        assert_eq!(key.step(true, true, || true, at(2000)), Some(Pressed::Hold));
+        assert_eq!(key.step(true, true, || true, at(6000)), None);
+        assert_eq!(key.step(false, true, || true, at(6100)), None);
         // Down where it doesn't count (WestPlay off its screen): neither.
-        assert_eq!(key.step(true, || false, at(7000)), None);
-        assert_eq!(key.step(true, || true, at(9500)), None);
-        assert_eq!(key.step(false, || true, at(9600)), None);
+        assert_eq!(key.step(true, true, || false, at(7000)), None);
+        assert_eq!(key.step(true, true, || true, at(9500)), None);
+        assert_eq!(key.step(false, true, || true, at(9600)), None);
         // Up and staying up: nothing.
-        assert_eq!(key.step(false, || true, at(9700)), None);
+        assert_eq!(key.step(false, true, || true, at(9700)), None);
     }
 
     #[test]
@@ -255,6 +258,21 @@ mod tests {
         assert!(taken(0x31));
         assert!(take_message(0x31, false));
         assert!(!taken(0x31) && !take_message(0x31, false) && !take_message(0x31, true));
+    }
+
+    #[test]
+    fn losing_focus_cancels_a_volume_press_and_its_hold() {
+        let now = Instant::now();
+        let mut key = Held::UP;
+        assert_eq!(key.step(true, true, || true, now), None);
+        assert_eq!(key.step(true, false, || true, now + Duration::from_secs(2)), None);
+        assert_eq!(key.step(true, true, || true, now + Duration::from_secs(4)), None);
+        assert_eq!(key.step(false, true, || true, now + Duration::from_secs(5)), None);
+        let later = now + Duration::from_secs(6);
+        assert_eq!(key.step(true, true, || true, later), None);
+        assert_eq!(key.step(false, false, || true, later), None);
+        assert_eq!(key.step(true, true, || true, later), None);
+        assert_eq!(key.step(false, true, || true, later), Some(Pressed::Press));
     }
 
     #[test]

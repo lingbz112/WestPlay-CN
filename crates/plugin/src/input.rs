@@ -36,6 +36,7 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::{GUID, HRESULT, Interface};
 
 use crate::hooks::{guarded, hook, vtable_entry};
@@ -347,6 +348,9 @@ unsafe fn on_device_state(device: *mut c_void, size: u32, state: *mut u8) {
     // SAFETY: `state` is `size` bytes the original call just filled; every read and write stays within them
     // (each axis and button checked against `size`).
     unsafe {
+        if !accepts_input() {
+            return;
+        }
         let kind = device_kind(device);
         if kind == DeviceKind::Keyboard && size == KEYBOARD_STATE_SIZE {
             let typing = typing::typing();
@@ -408,7 +412,7 @@ unsafe fn on_device_data(
     // (their size checked to hold an event's head); only those are read, and fewer kept.
     unsafe {
         let kind = device_kind(device);
-        if kind == DeviceKind::Other {
+        if kind == DeviceKind::Other || !accepts_input() {
             return;
         }
         if matches!(kind, DeviceKind::Mouse(_)) && flags & DIGDD_PEEK == 0 {
@@ -621,13 +625,57 @@ fn to_screen(object: Option<MouseObject>, value: u32) {
     }
 }
 
+static FOCUSED: AtomicBool = AtomicBool::new(false);
+static WAIT_FOR_RELEASE: AtomicBool = AtomicBool::new(false);
+
+// A composition swap chain need not have an output HWND. The plugin runs in the game's process.
+fn game_in_front() -> bool {
+    let mut owner = 0;
+    // SAFETY: the window may disappear; the output is valid and a failed query means no input.
+    unsafe {
+        let window = GetForegroundWindow();
+        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut owner)) != 0 && owner == std::process::id()
+    }
+}
+
+pub fn accepts_input() -> bool {
+    if !FOCUSED.load(Ordering::Acquire) {
+        return false;
+    }
+    if !game_in_front() {
+        lost_focus();
+        return false;
+    }
+    true
+}
+
+// A minimised game may stop presenting frames before it sees the keys come up.
+fn lost_focus() {
+    if FOCUSED.swap(false, Ordering::AcqRel) {
+        TOGGLED.store(false, Ordering::Release);
+        for key in &DIK_TAKEN {
+            key.store(false, Ordering::Release);
+        }
+        set_active(false);
+    }
+}
+
 /// Whether the player is using the screen: WestPlay is on it and the interaction key (the player's choice,
 /// through the bridge) is held, or toggled on. Publishes changes to the app. Without WestPlay on the screen,
 /// the key takes nothing from the game.
 pub fn interaction_active() -> bool {
     // Never while the game is paused: its menu and its map are used with the mouse (owner 2026-10-21: toggled
     // on, the menu couldn't be used).
-    let active = bridge::screen_on() && !crate::telemetry::paused() && interaction_key_held();
+    let active = FOCUSED.load(Ordering::Acquire)
+        && !WAIT_FOR_RELEASE.load(Ordering::Acquire)
+        && bridge::screen_on()
+        && !crate::telemetry::paused()
+        && interaction_key_held();
+    set_active(active);
+    active
+}
+
+fn set_active(active: bool) {
     if ACTIVE.swap(active, Ordering::AcqRel) != active {
         log!("screen interaction {}", if active { "on" } else { "off" });
         if !active {
@@ -640,7 +688,6 @@ pub fn interaction_active() -> bool {
             pointer.active.store(active as u32, Ordering::Release);
         }
     }
-    active
 }
 
 /// Whether the interaction key says the screen is used, whether or not WestPlay is on it: held, or (the
@@ -669,10 +716,25 @@ static TOGGLED: AtomicBool = AtomicBool::new(false);
 /// Whether the interaction key was down at the last frame.
 static KEY_WAS_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Once a frame: in toggle mode, each press of the interaction key turns using the screen on or off. It's
-/// off whenever WestPlay isn't on the screen, and as the game pauses.
-pub fn on_frame() {
-    let pressed = newly_down(&KEY_WAS_DOWN, interaction_key_down());
+/// The first frame back samples already-held keys without treating them as new presses.
+pub fn on_frame() -> bool {
+    if !game_in_front() {
+        lost_focus();
+        return false;
+    }
+    update_interaction(interaction_key_down())
+}
+
+fn update_interaction(down: bool) -> bool {
+    let pressed = newly_down(&KEY_WAS_DOWN, down);
+    if !FOCUSED.load(Ordering::Acquire) {
+        WAIT_FOR_RELEASE.store(down, Ordering::Release);
+        FOCUSED.store(true, Ordering::Release);
+        return false;
+    }
+    if !down {
+        WAIT_FOR_RELEASE.store(false, Ordering::Release);
+    }
     let off = if !toggle_mode() {
         Some("held mode")
     } else if !bridge::screen_on() {
@@ -687,11 +749,10 @@ pub fn on_frame() {
         if TOGGLED.swap(false, Ordering::AcqRel) {
             log!("screen use toggled off: {why}");
         }
-        return;
-    }
-    if pressed {
+    } else if pressed {
         TOGGLED.fetch_xor(true, Ordering::AcqRel);
     }
+    true
 }
 
 /// Whether a key is down now and wasn't at the last look (`was_down`, which takes `down` for the next). The
@@ -771,13 +832,27 @@ mod tests {
     /// A DirectInput press that's WestPlay's is kept from the game until its release, the release too; then the
     /// key is the game's again. A key not bound is never kept.
     #[test]
-    fn a_directinput_press_of_westplays_is_kept_to_its_release() {
+    fn a_directinput_press_is_kept_until_release_or_focus_loss() {
         assert!(!dik_taken(0x03, true), "not bound, not WestPlay's");
         assert!(!dik_taken(0x03, false));
         DIK_TAKEN[0x04].store(true, Ordering::Release);
         assert!(dik_taken(0x04, true), "held");
         assert!(dik_taken(0x04, false), "its release kept too");
         assert!(!dik_taken(0x04, false) && !dik_taken(0x04, true), "the game's again");
+
+        DIK_TAKEN[0x04].store(true, Ordering::Release);
+        FOCUSED.store(true, Ordering::Release);
+        TOGGLED.store(true, Ordering::Release);
+        lost_focus();
+        assert!(!dik_taken(0x04, false));
+        assert!(!TOGGLED.load(Ordering::Acquire));
+        assert!(!accepts_input());
+        assert!(!update_interaction(true));
+        assert!(update_interaction(true));
+        assert!(WAIT_FOR_RELEASE.load(Ordering::Acquire));
+        assert!(update_interaction(false));
+        assert!(!WAIT_FOR_RELEASE.load(Ordering::Acquire));
+        lost_focus();
     }
 
     #[test]

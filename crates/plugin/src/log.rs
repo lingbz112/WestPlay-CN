@@ -258,6 +258,13 @@ fn first_at(place: usize) -> bool {
 unsafe extern "system" fn on_unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
     /// Windows' `EXCEPTION_CONTINUE_SEARCH`: its own handling goes on.
     const CONTINUE_SEARCH: i32 = 0;
+    // Another plugin's filter may hand the exception back to us on the same thread.
+    thread_local! {
+        static HANDLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if HANDLING.replace(true) {
+        return CONTINUE_SEARCH;
+    }
     // SAFETY: Windows' pointers to the exception, only read; the handle is the log file's, kept open; the filter
     // before the plugin's is called with what Windows gave this one.
     unsafe {
@@ -276,14 +283,17 @@ unsafe extern "system" fn on_unhandled(info: *const EXCEPTION_POINTERS) -> i32 {
         }
         // The calls that led there were written with its first sighting ([`on_exception`]): from here, Windows'
         // walk of the stack doesn't reach them.
-        match UNHANDLED_BEFORE.load(Ordering::Acquire) {
+        let result = match UNHANDLED_BEFORE.load(Ordering::Acquire) {
             0 => CONTINUE_SEARCH,
+            before if before == on_unhandled as *const () as usize => CONTINUE_SEARCH,
             before => {
                 let before =
                     std::mem::transmute::<usize, unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32>(before);
                 before(info)
             }
-        }
+        };
+        HANDLING.set(false);
+        result
     }
 }
 
@@ -380,6 +390,31 @@ mod tests {
         stop_catching_crashes();
         assert_eq!(EXCEPTION_HANDLER.load(Ordering::Acquire), 0);
         assert_eq!(UNHANDLED_SET.load(Ordering::Acquire), 0);
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn other_filter(info: *const EXCEPTION_POINTERS) -> i32 {
+            // Bound the loop even if the plugin forwards the same exception back to us.
+            if CALLS.fetch_add(1, Ordering::Relaxed) == 0 {
+                // SAFETY: the test's pointers live through both calls.
+                return unsafe { on_unhandled(info) };
+            }
+            1
+        }
+        let info = EXCEPTION_POINTERS::default();
+        UNHANDLED_BEFORE.store(other_filter as *const () as usize, Ordering::Release);
+        // SAFETY: the empty pointers are valid for both filters, neither needs a record.
+        let first = unsafe { on_unhandled(&info) };
+        let calls = CALLS.load(Ordering::Relaxed);
+        // SAFETY: the same pointers, now in a separate call after the first returned.
+        let next = unsafe { on_unhandled(&info) };
+        UNHANDLED_BEFORE.store(on_unhandled as *const () as usize, Ordering::Release);
+        // SAFETY: the empty pointers remain valid for the self-referencing filter.
+        let direct = unsafe { on_unhandled(&info) };
+        UNHANDLED_BEFORE.store(0, Ordering::Release);
+        assert_eq!(calls, 1);
+        assert_eq!(first, 0);
+        assert_eq!(next, 1);
+        assert_eq!(direct, 0);
     }
 
     /// An exception raised at one place again and again (code catching its own) is written once, and others still

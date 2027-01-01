@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCSTR, s, w};
 
 use crate::hooks::{guarded, hook};
-use crate::{keybinds, typing};
+use crate::{input, keybinds, typing};
 
 type PeekMessageWFn = unsafe extern "system" fn(*mut MSG, HWND, u32, u32, u32) -> BOOL;
 type GetMessageWFn = unsafe extern "system" fn(*mut MSG, HWND, u32, u32) -> BOOL;
@@ -118,12 +118,15 @@ unsafe extern "system" fn get_key_state(key: i32) -> i16 {
 /// Whether the game's polling sees `key` up whatever it is: any key but its own while the player types, and a
 /// key bound to WestPlay while its binding counts (`keybinds`).
 fn hidden(key: u32) -> bool {
-    (typing::typing() && !typing::stays_the_games(key)) || keybinds::taken(key)
+    input::accepts_input() && ((typing::typing() && !typing::stays_the_games(key)) || keybinds::taken(key))
 }
 
 /// While the player types, takes every key's messages (but the game's own) away from the game, turning them
 /// into `WM_NULL`, each press queued as what it types; and a bound key's presses while its binding counts.
 fn filter(msg: &mut MSG) {
+    if !input::accepts_input() {
+        return;
+    }
     let key = msg.wParam.0 as u32;
     let typed = typing::typing()
         && matches!(
